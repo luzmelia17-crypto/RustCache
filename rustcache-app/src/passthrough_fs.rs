@@ -31,7 +31,7 @@ use winfsp::filesystem::{
     WideNameInfo,
 };
 use winfsp::host::{FileSystemHost, VolumeParams};
-use winfsp::{FspError, Result as FspResult, U16CStr, U16CString};
+use winfsp::{FspError, Result as FspResult, U16CStr};
 
 const MAX_SEQ_CACHE_BYTES: usize = 512 * 1024;
 const INSTALLER_GUARD_WRITE_THRESHOLD: u64 = 32 * 1024 * 1024;
@@ -1088,6 +1088,7 @@ impl FileSystemContext for CachedPassthroughFs {
         file_attributes: u32,
         replace_file_attributes: bool,
         _allocation_size: u64,
+        _extra_buffer: Option<&[u8]>,
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
         context.file.set_len(0).map_err(Self::map_io_err)?;
@@ -1435,7 +1436,7 @@ impl FileSystemContext for CachedPassthroughFs {
                     let mut d = DirInfo::<255>::new();
                     Self::fill_file_info_from_meta(&meta_dot, 0, d.file_info_mut());
                     let dot_w: Vec<u16> = ".".encode_utf16().collect();
-                    if d.set_name_raw(&dot_w).is_ok() {
+                    if d.set_name_raw(dot_w.as_slice()).is_ok() {
                         let _ = dir_lock.write(&mut d);
                     }
                 }
@@ -1444,7 +1445,7 @@ impl FileSystemContext for CachedPassthroughFs {
                         let mut d = DirInfo::<255>::new();
                         Self::fill_file_info_from_meta(&meta_p, 0, d.file_info_mut());
                         let ddot_w: Vec<u16> = "..".encode_utf16().collect();
-                        if d.set_name_raw(&ddot_w).is_ok() {
+                        if d.set_name_raw(ddot_w.as_slice()).is_ok() {
                             let _ = dir_lock.write(&mut d);
                         }
                     }
@@ -1457,7 +1458,7 @@ impl FileSystemContext for CachedPassthroughFs {
                         let mut dir_info = DirInfo::<255>::new();
                         Self::fill_file_info_from_meta(&meta, 0, dir_info.file_info_mut());
                         let wide: Vec<u16> = entry.file_name().encode_wide().collect();
-                        if dir_info.set_name_raw(&wide).is_ok() {
+                        if dir_info.set_name_raw(wide.as_slice()).is_ok() {
                             let _ = dir_lock.write(&mut dir_info);
                         }
                     }
@@ -1666,15 +1667,9 @@ impl MountedCacheSession {
                 }
             };
 
-            let mount_str = match U16CString::from_str(&mount_target_host) {
-                Ok(s) => s,
-                Err(_) => {
-                    let _ = ready_tx.send(Err("Destino de montaje inválido.".into()));
-                    return;
-                }
-            };
+            let mount_os = std::ffi::OsString::from(&mount_target_host);
 
-            if let Err(e) = host.mount(mount_str.as_ucstr()) {
+            if let Err(e) = host.mount(&mount_os) {
                 let _ = ready_tx.send(Err(format!(
                     "No se pudo montar en '{}': {:?}",
                     mount_target_host, e

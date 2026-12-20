@@ -251,7 +251,7 @@ impl RustCacheApp {
         if self.config.mount_mode == MountMode::EmptyFolder {
             let mp_lower = mount_target.to_ascii_lowercase();
             let hr_lower = hdd_root.to_string_lossy().to_ascii_lowercase();
-            let hr_prefix = format!("{}\\", hr_lower.trim_end_matches('\\'));
+            let hr_prefix = format!("{}\", hr_lower.trim_end_matches('\'));
             if mp_lower == hr_lower || mp_lower.starts_with(&hr_prefix) {
                 self.status_msg =
                     "No puedes montar la carpeta acelerada dentro del propio HDD origen (evita bucle infinito)."
@@ -361,9 +361,9 @@ impl RustCacheApp {
             egui::Color32::from_rgb(30, 33, 40)
         };
         let stroke = if selected {
-            egui::Stroke::new(2.0, accent)
+            egui::Stroke::new(2.0_f32, accent)
         } else {
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 60, 70))
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(55, 60, 70))
         };
 
         egui::Frame::none()
@@ -443,7 +443,7 @@ impl eframe::App for RustCacheApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 // Cabecera
                 ui.horizontal(|ui| {
-                    ui.heading("RustCache v0.4.1 — HDD + SSD");
+                    ui.heading("RustCache v0.4.2 — HDD + SSD");
                     if self.is_admin {
                         ui.colored_label(
                             egui::Color32::from_rgb(120, 220, 140),
@@ -482,7 +482,7 @@ impl eframe::App for RustCacheApp {
                     ui.add_space(6.0);
                     egui::Frame::none()
                         .fill(egui::Color32::from_rgb(55, 28, 28))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 95, 95)))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(220, 95, 95)))
                         .rounding(8.0)
                         .inner_margin(10.0)
                         .show(ui, |ui| {
@@ -538,6 +538,7 @@ impl eframe::App for RustCacheApp {
                     if self.hdds.is_empty() {
                         cols[1].label("No se detectó ningún disco mecánico (HDD).");
                     } else {
+                        let mut refresh_libs = false;
                         for (i, hdd) in self.hdds.iter().enumerate() {
                             if Self::draw_disk_card(
                                 &mut cols[1],
@@ -549,9 +550,12 @@ impl eframe::App for RustCacheApp {
                             ) && !locked
                             {
                                 self.selected_hdd = Some(i);
-                                self.refresh_detected_libraries();
+                                refresh_libs = true;
                             }
                             cols[1].add_space(5.0);
+                        }
+                        if refresh_libs {
+                            self.refresh_detected_libraries();
                         }
                     }
                 });
@@ -1037,7 +1041,7 @@ fn main() -> eframe::Result<()> {
 
     let fq_clone = Arc::clone(&force_quit);
     eframe::run_native(
-        "RustCache v0.4.1 — Acelerador HDD + SSD",
+        "RustCache v0.4.2 — Acelerador HDD + SSD",
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());

@@ -119,7 +119,10 @@ impl AppConfig {
 // ============================================================================
 
 const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+const KEY_QUERY_VALUE: u32 = 0x0001;
 const KEY_SET_VALUE: u32 = 0x0002;
+const KEY_WOW64_32KEY: u32 = 0x0200;
 const REG_SZ: u32 = 1;
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_ELEVATION_CLASS: u32 = 20;
@@ -159,6 +162,14 @@ extern "system" {
         cb_data: u32,
     ) -> i32;
     fn RegDeleteValueW(hkey: isize, value_name: *const u16) -> i32;
+    fn RegQueryValueExW(
+        hkey: isize,
+        value_name: *const u16,
+        reserved: *const u32,
+        dw_type: *mut u32,
+        lp_data: *mut u8,
+        lpcb_data: *mut u32,
+    ) -> i32;
     fn RegCloseKey(hkey: isize) -> i32;
     fn OpenProcessToken(
         process_handle: *mut c_void,
@@ -178,6 +189,10 @@ extern "system" {
 extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetLastError() -> u32;
+    fn SetDllDirectoryW(path_name: *const u16) -> i32;
+    fn LoadLibraryW(lib_file_name: *const u16) -> *mut c_void;
+    fn GetProcAddress(hmodule: *mut c_void, proc_name: *const u8) -> *const c_void;
     fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
     fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
     fn QueryFullProcessImageNameW(
@@ -345,4 +360,130 @@ pub fn get_foreground_process_path() -> Option<String> {
             None
         }
     }
+}
+
+fn read_hklm_string(subkey: &str, value: &str, extra_flags: u32) -> Option<String> {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value);
+    let mut hkey: isize = 0;
+    let st = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | extra_flags,
+            &mut hkey,
+        )
+    };
+    if st != 0 {
+        return None;
+    }
+
+    let mut reg_type = 0u32;
+    let mut buf_bytes = 0u32;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut buf_bytes,
+        )
+    };
+    if q1 != 0 || buf_bytes == 0 {
+        unsafe { RegCloseKey(hkey) };
+        return None;
+    }
+
+    let mut raw = vec![0u8; buf_bytes as usize];
+    let q2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            raw.as_mut_ptr(),
+            &mut buf_bytes,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if q2 != 0 {
+        return None;
+    }
+
+    let wide: Vec<u16> = raw[..buf_bytes as usize]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&w| w != 0)
+        .collect();
+    let s = String::from_utf16_lossy(&wide).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Busca y precarga `winfsp-x64.dll` en la ruta de búsqueda DLL de Windows antes de `winfsp_init()`,
+/// evitando el error `WIN32(1285)` (ERROR_DELAY_LOAD_FAILED) cuando `WinFsp\bin` no está en PATH.
+pub fn preload_winfsp_dll() -> Result<String, String> {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidate_dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Some(dir) = read_hklm_string(r"SOFTWARE\WinFsp", "InstallDir", KEY_WOW64_32KEY) {
+        candidate_dirs.push(PathBuf::from(&dir).join("bin"));
+        candidate_dirs.push(PathBuf::from(&dir));
+    }
+    if let Some(dir) = read_hklm_string(r"SOFTWARE\WinFsp", "InstallDir", 0) {
+        candidate_dirs.push(PathBuf::from(&dir).join("bin"));
+        candidate_dirs.push(PathBuf::from(&dir));
+    }
+    candidate_dirs.push(PathBuf::from(r"C:\Program Files (x86)\WinFsp\bin"));
+    candidate_dirs.push(PathBuf::from(r"C:\Program Files\WinFsp\bin"));
+
+    for dir in candidate_dirs {
+        let dll_path = dir.join("winfsp-x64.dll");
+        if !dll_path.is_file() {
+            continue;
+        }
+        let dir_w: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        unsafe {
+            SetDllDirectoryW(dir_w.as_ptr());
+        }
+
+        let dll_w: Vec<u16> = dll_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let hmod = unsafe { LoadLibraryW(dll_w.as_ptr()) };
+        if hmod.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "Se encontró '{}' pero LoadLibraryW falló (Win32 {}).",
+                dll_path.display(),
+                err
+            ));
+        }
+
+        // También registrar por nombre base tras SetDllDirectoryW para delayimp.lib
+        let bare_w = to_wide_null("winfsp-x64.dll");
+        let _ = unsafe { LoadLibraryW(bare_w.as_ptr()) };
+
+        let ver_str = unsafe {
+            let sym = GetProcAddress(hmod, b"FspVersion\0".as_ptr());
+            if !sym.is_null() {
+                let fsp_version: extern "system" fn(*mut u32) -> i32 = std::mem::transmute(sym);
+                let mut v = 0u32;
+                if fsp_version(&mut v) == 0 {
+                    format!("v{}.{}", v >> 16, v & 0xFFFF)
+                } else {
+                    "versión desconocida".into()
+                }
+            } else {
+                "sin símbolo FspVersion".into()
+            }
+        };
+
+        return Ok(format!("{} ({})", dll_path.display(), ver_str));
+    }
+
+    Err("No se encontró winfsp-x64.dll en C:\\Program Files (x86)\\WinFsp\\bin ni en el Registro. Ejecuta el instalador .msi de winfsp.dev.".into())
 }

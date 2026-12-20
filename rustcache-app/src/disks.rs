@@ -48,6 +48,10 @@ impl VolumeDiskInfo {
         self.free_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
     }
 
+    pub fn is_physical(&self) -> bool {
+        self.physical_disk_index != u32::MAX
+    }
+
     /// Calcula automáticamente un archivo de caché seguro dejando 20% del disco libre (tope 128 GB).
     pub fn recommended_cache_bytes(&self) -> u64 {
         let min_free_reserve = (self.total_bytes as f64 * 0.20) as u64;
@@ -95,9 +99,10 @@ fn open_device_metadata(path: &str) -> Option<HANDLE> {
     (h != INVALID_HANDLE_VALUE).then_some(h)
 }
 
+/// Usa un buffer de 4 KB para soportar volúmenes con múltiples extensiones (discos dinámicos/extendidos).
 fn query_physical_index(letter: char) -> Option<u32> {
     let handle = open_device_metadata(&format!(r"\\.\{}:", letter))?;
-    let mut extents = VOLUME_DISK_EXTENTS::default();
+    let mut buf = vec![0u8; 4096];
     let mut bytes = 0u32;
     let ok = unsafe {
         DeviceIoControl(
@@ -105,23 +110,42 @@ fn query_physical_index(letter: char) -> Option<u32> {
             IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
             None,
             0,
-            Some(&mut extents as *mut _ as *mut c_void),
-            size_of::<VOLUME_DISK_EXTENTS>() as u32,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            buf.len() as u32,
             Some(&mut bytes),
             None,
         )
         .is_ok()
     };
     unsafe { let _ = CloseHandle(handle); }
-    (ok && extents.NumberOfDiskExtents >= 1).then_some(extents.Extents[0].DiskNumber)
+    if !ok || (bytes as usize) < size_of::<VOLUME_DISK_EXTENTS>() {
+        return None;
+    }
+    let extents = unsafe { &*(buf.as_ptr() as *const VOLUME_DISK_EXTENTS) };
+    (extents.NumberOfDiskExtents >= 1).then_some(extents.Extents[0].DiskNumber)
+}
+
+fn model_looks_like_ssd(model: &str) -> bool {
+    let up = model.to_ascii_uppercase();
+    const SSD_PATTERNS: &[&str] = &[
+        "WDS", "WD_BLACK SN", "WD BLUE SN", "WD GREEN", "SSD", "NVME",
+        "KINGSTON SA", "KINGSTON SNV", "KC3000", "A400", "A2000",
+        "SAMSUNG 8", "SAMSUNG 9", "EVO", "QVO", "MZ-",
+        "CRUCIAL", "CT120", "CT240", "CT250", "CT480", "CT500", "CT1000", "CT2000", "BX500", "MX500",
+        "ADATA SU", "XPG", "SANDISK", "LEXAR", "SABRENT", "KIOXIA",
+        "PATRIOT", "TEAM T253", "GIGABYTE GP", "SOLIDIGM", "PNY CS", "NETAC", "HIKVISION", "EMTEC",
+    ];
+    SSD_PATTERNS.iter().any(|p| up.contains(p))
 }
 
 fn model_looks_like_hdd(model: &str) -> bool {
     let up = model.to_ascii_uppercase();
     const HDD_PATTERNS: &[&str] = &[
         "DT01ACA", "HDWD", "MQ01", "MQ04", "MG0",
-        "ST1000", "ST2000", "ST3000", "ST4000", "ST5000", "ST6000", "ST8000", "BARRACUDA", "IRONWOLF", "SKYHAWK",
-        "WDC WD", "WD10EZ", "WD20EZ", "WD30EZ", "WD40EZ", "WD10SPZX", "WD20SPZX", "WD10JPVX",
+        "ST1000", "ST2000", "ST3000", "ST4000", "ST5000", "ST6000", "ST8000", "ST500DM",
+        "BARRACUDA", "IRONWOLF", "SKYHAWK",
+        "WDC WD1", "WDC WD2", "WDC WD3", "WDC WD4", "WDC WD5", "WDC WD6", "WDC WD8",
+        "WD10EZ", "WD20EZ", "WD30EZ", "WD40EZ", "WD10SPZX", "WD20SPZX", "WD10JPVX",
         "HGST", "HITACHI", "HUS72", "HTS54", "HTS72", "HDD",
     ];
     HDD_PATTERNS.iter().any(|p| up.contains(p))
@@ -132,14 +156,14 @@ fn query_disk_model_and_type(disk_index: u32) -> (String, bool) {
         return (format!("Disco #{}", disk_index), false);
     };
 
-    // 1. Seek Penalty (algunos controladores SATA/RAID devuelven false erróneamente en HDDs)
+    // 1. Seek Penalty
     let q_pen = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceSeekPenaltyProperty,
         QueryType: PropertyStandardQuery,
         AdditionalParameters: [0],
     };
     let mut pen = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
-    let mut bytes = 0u32;
+    let mut bytes_pen = 0u32;
     let ok_pen = unsafe {
         DeviceIoControl(
             handle,
@@ -148,19 +172,20 @@ fn query_disk_model_and_type(disk_index: u32) -> (String, bool) {
             size_of::<STORAGE_PROPERTY_QUERY>() as u32,
             Some(&mut pen as *mut _ as *mut c_void),
             size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
-            Some(&mut bytes),
+            Some(&mut bytes_pen),
             None,
         )
         .is_ok()
     };
 
-    // 2. TRIM descriptor (los HDD mecánicos SATA no soportan TRIM; todos los SSD modernos sí)
+    // 2. TRIM descriptor
     let q_trim = STORAGE_PROPERTY_QUERY {
         PropertyId: STORAGE_PROPERTY_ID(STORAGE_DEVICE_TRIM_PROPERTY_ID),
         QueryType: PropertyStandardQuery,
         AdditionalParameters: [0],
     };
     let mut trim = DeviceTrimDescriptorRaw::default();
+    let mut bytes_trim = 0u32;
     let ok_trim = unsafe {
         DeviceIoControl(
             handle,
@@ -169,19 +194,20 @@ fn query_disk_model_and_type(disk_index: u32) -> (String, bool) {
             size_of::<STORAGE_PROPERTY_QUERY>() as u32,
             Some(&mut trim as *mut _ as *mut c_void),
             size_of::<DeviceTrimDescriptorRaw>() as u32,
-            Some(&mut bytes),
+            Some(&mut bytes_trim),
             None,
         )
         .is_ok()
     };
 
-    // 3. Descriptor del dispositivo (modelo + BusType para detectar NVMe)
+    // 3. Descriptor del dispositivo (modelo + BusType)
     let q_desc = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceProperty,
         QueryType: PropertyStandardQuery,
         AdditionalParameters: [0],
     };
     let mut buf = vec![0u8; 1024];
+    let mut bytes_desc = 0u32;
     let ok_desc = unsafe {
         DeviceIoControl(
             handle,
@@ -190,14 +216,14 @@ fn query_disk_model_and_type(disk_index: u32) -> (String, bool) {
             size_of::<STORAGE_PROPERTY_QUERY>() as u32,
             Some(buf.as_mut_ptr() as *mut c_void),
             buf.len() as u32,
-            Some(&mut bytes),
+            Some(&mut bytes_desc),
             None,
         )
         .is_ok()
     };
     unsafe { let _ = CloseHandle(handle); }
 
-    let (final_name, bus_type) = if ok_desc {
+    let (final_name, bus_type) = if ok_desc && (bytes_desc as usize) >= size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
         let desc = unsafe { &*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
         let vendor = read_cstr_at(&buf, desc.VendorIdOffset);
         let product = read_cstr_at(&buf, desc.ProductIdOffset);
@@ -212,14 +238,24 @@ fn query_disk_model_and_type(disk_index: u32) -> (String, bool) {
         (format!("Disco #{}", disk_index), 0)
     };
 
-    let is_hdd = if bus_type == BUS_TYPE_NVME {
+    let valid_pen = ok_pen && (bytes_pen as usize) >= size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>();
+    let valid_trim = ok_trim
+        && (bytes_trim as usize) >= size_of::<DeviceTrimDescriptorRaw>()
+        && (trim.size as usize) >= size_of::<DeviceTrimDescriptorRaw>();
+
+    // Orden de prioridad estricto:
+    // 1. NVMe o modelo SSD conocido (ej. WDC WDS120G2G0B) -> siempre SSD
+    // 2. Modelo HDD conocido (ej. TOSHIBA DT01ACA1) -> siempre HDD
+    // 3. SeekPenalty de Windows -> HDD si true
+    // 4. TRIM deshabilitado en descriptor válido -> HDD
+    let is_hdd = if bus_type == BUS_TYPE_NVME || model_looks_like_ssd(&final_name) {
         false
-    } else if ok_pen && pen.IncursSeekPenalty.as_bool() {
+    } else if model_looks_like_hdd(&final_name) {
         true
-    } else if ok_trim && trim.trim_enabled == 0 {
+    } else if valid_pen && pen.IncursSeekPenalty.as_bool() {
         true
     } else {
-        model_looks_like_hdd(&final_name)
+        valid_trim && trim.trim_enabled == 0
     };
 
     (final_name, is_hdd)
@@ -265,7 +301,7 @@ pub fn scan_volumes() -> (Vec<VolumeDiskInfo>, Vec<char>) {
                 let (m, hdd) = query_disk_model_and_type(idx);
                 (idx, m, hdd)
             }
-            None => (u32::MAX, format!("Volumen {}:", letter), false),
+            None => (u32::MAX, format!("Volumen {}:", letter), true),
         };
 
         volumes.push(VolumeDiskInfo {

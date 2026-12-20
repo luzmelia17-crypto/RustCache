@@ -1430,7 +1430,7 @@ impl FileSystemContext for CachedPassthroughFs {
         buffer: &mut [u8],
     ) -> FspResult<u32> {
         let dir_path = context.full_path.read().unwrap().clone();
-        if let Ok(mut dir_lock) = context.dir_buffer.acquire(marker.is_none(), None) {
+        if let Ok(dir_lock) = context.dir_buffer.acquire(marker.is_none(), None) {
             if dir_path != self.hdd_root {
                 if let Ok(meta_dot) = std::fs::metadata(&dir_path) {
                     let mut d = DirInfo::<255>::new();

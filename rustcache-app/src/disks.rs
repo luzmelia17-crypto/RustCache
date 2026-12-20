@@ -8,16 +8,26 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Ioctl::{
-    DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY,
-    PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
-    STORAGE_PROPERTY_QUERY, STORAGE_TEMPERATURE_DATA_DESCRIPTOR, StorageDeviceProperty,
-    StorageDeviceSeekPenaltyProperty, StorageDeviceTemperatureProperty, VOLUME_DISK_EXTENTS,
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY,
+    STORAGE_TEMPERATURE_DATA_DESCRIPTOR, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
+    StorageDeviceTemperatureProperty, VOLUME_DISK_EXTENTS,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::IO::DeviceIoControl;
 
 const DRIVE_FIXED: u32 = 3;
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+const STORAGE_DEVICE_TRIM_PROPERTY_ID: i32 = 8;
+const BUS_TYPE_NVME: i32 = 17;
+
+#[repr(C)]
+#[derive(Default)]
+struct DeviceTrimDescriptorRaw {
+    version: u32,
+    size: u32,
+    trim_enabled: u8,
+}
 
 #[derive(Debug, Clone)]
 pub struct VolumeDiskInfo {
@@ -106,9 +116,23 @@ fn query_physical_index(letter: char) -> Option<u32> {
     (ok && extents.NumberOfDiskExtents >= 1).then_some(extents.Extents[0].DiskNumber)
 }
 
-fn query_disk_model_and_type(disk_index: u32) -> Option<(String, bool)> {
-    let handle = open_device_metadata(&format!(r"\\.\PhysicalDrive{}", disk_index))?;
+fn model_looks_like_hdd(model: &str) -> bool {
+    let up = model.to_ascii_uppercase();
+    const HDD_PATTERNS: &[&str] = &[
+        "DT01ACA", "HDWD", "MQ01", "MQ04", "MG0",
+        "ST1000", "ST2000", "ST3000", "ST4000", "ST5000", "ST6000", "ST8000", "BARRACUDA", "IRONWOLF", "SKYHAWK",
+        "WDC WD", "WD10EZ", "WD20EZ", "WD30EZ", "WD40EZ", "WD10SPZX", "WD20SPZX", "WD10JPVX",
+        "HGST", "HITACHI", "HUS72", "HTS54", "HTS72", "HDD",
+    ];
+    HDD_PATTERNS.iter().any(|p| up.contains(p))
+}
 
+fn query_disk_model_and_type(disk_index: u32) -> (String, bool) {
+    let Some(handle) = open_device_metadata(&format!(r"\\.\PhysicalDrive{}", disk_index)) else {
+        return (format!("Disco #{}", disk_index), false);
+    };
+
+    // 1. Seek Penalty (algunos controladores SATA/RAID devuelven false erróneamente en HDDs)
     let q_pen = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceSeekPenaltyProperty,
         QueryType: PropertyStandardQuery,
@@ -130,13 +154,35 @@ fn query_disk_model_and_type(disk_index: u32) -> Option<(String, bool)> {
         .is_ok()
     };
 
+    // 2. TRIM descriptor (los HDD mecánicos SATA no soportan TRIM; todos los SSD modernos sí)
+    let q_trim = STORAGE_PROPERTY_QUERY {
+        PropertyId: STORAGE_PROPERTY_ID(STORAGE_DEVICE_TRIM_PROPERTY_ID),
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut trim = DeviceTrimDescriptorRaw::default();
+    let ok_trim = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&q_trim as *const _ as *const c_void),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(&mut trim as *mut _ as *mut c_void),
+            size_of::<DeviceTrimDescriptorRaw>() as u32,
+            Some(&mut bytes),
+            None,
+        )
+        .is_ok()
+    };
+
+    // 3. Descriptor del dispositivo (modelo + BusType para detectar NVMe)
     let q_desc = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceProperty,
         QueryType: PropertyStandardQuery,
         AdditionalParameters: [0],
     };
     let mut buf = vec![0u8; 1024];
-    let _ = unsafe {
+    let ok_desc = unsafe {
         DeviceIoControl(
             handle,
             IOCTL_STORAGE_QUERY_PROPERTY,
@@ -147,23 +193,36 @@ fn query_disk_model_and_type(disk_index: u32) -> Option<(String, bool)> {
             Some(&mut bytes),
             None,
         )
+        .is_ok()
     };
     unsafe { let _ = CloseHandle(handle); }
 
-    if !ok_pen {
-        return None;
-    }
-
-    let desc = unsafe { &*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
-    let vendor = read_cstr_at(&buf, desc.VendorIdOffset);
-    let product = read_cstr_at(&buf, desc.ProductIdOffset);
-    let model = format!("{} {}", vendor, product).trim().to_string();
-    let final_name = if model.is_empty() {
-        format!("Disco #{}", disk_index)
+    let (final_name, bus_type) = if ok_desc {
+        let desc = unsafe { &*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
+        let vendor = read_cstr_at(&buf, desc.VendorIdOffset);
+        let product = read_cstr_at(&buf, desc.ProductIdOffset);
+        let model = format!("{} {}", vendor, product).trim().to_string();
+        let name = if model.is_empty() {
+            format!("Disco #{}", disk_index)
+        } else {
+            model
+        };
+        (name, desc.BusType.0)
     } else {
-        model
+        (format!("Disco #{}", disk_index), 0)
     };
-    Some((final_name, pen.IncursSeekPenalty.as_bool()))
+
+    let is_hdd = if bus_type == BUS_TYPE_NVME {
+        false
+    } else if ok_pen && pen.IncursSeekPenalty.as_bool() {
+        true
+    } else if ok_trim && trim.trim_enabled == 0 {
+        true
+    } else {
+        model_looks_like_hdd(&final_name)
+    };
+
+    (final_name, is_hdd)
 }
 
 pub fn scan_volumes() -> (Vec<VolumeDiskInfo>, Vec<char>) {
@@ -201,18 +260,22 @@ pub fn scan_volumes() -> (Vec<VolumeDiskInfo>, Vec<char>) {
             continue;
         }
 
-        if let Some(disk_idx) = query_physical_index(letter) {
-            if let Some((model, is_hdd)) = query_disk_model_and_type(disk_idx) {
-                volumes.push(VolumeDiskInfo {
-                    letter,
-                    physical_disk_index: disk_idx,
-                    model,
-                    total_bytes: total,
-                    free_bytes: free_avail,
-                    is_hdd,
-                });
+        let (disk_idx, model, is_hdd) = match query_physical_index(letter) {
+            Some(idx) => {
+                let (m, hdd) = query_disk_model_and_type(idx);
+                (idx, m, hdd)
             }
-        }
+            None => (u32::MAX, format!("Volumen {}:", letter), false),
+        };
+
+        volumes.push(VolumeDiskInfo {
+            letter,
+            physical_disk_index: disk_idx,
+            model,
+            total_bytes: total,
+            free_bytes: free_avail,
+            is_hdd,
+        });
     }
 
     (volumes, free_letters)
@@ -243,6 +306,9 @@ pub fn discover_game_libraries(hdd_letter: char) -> Vec<String> {
 }
 
 pub fn read_ssd_temperature_c(disk_index: u32) -> Option<i16> {
+    if disk_index == u32::MAX {
+        return None;
+    }
     let handle = open_device_metadata(&format!(r"\\.\PhysicalDrive{}", disk_index))?;
     let query = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceTemperatureProperty,

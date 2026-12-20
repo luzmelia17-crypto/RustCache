@@ -28,12 +28,12 @@ enum AsyncTaskResult {
 
 struct RustCacheApp {
     config: AppConfig,
-    ssds: Vec<VolumeDiskInfo>,
-    hdds: Vec<VolumeDiskInfo>,
+    volumes: Vec<VolumeDiskInfo>,
     free_letters: Vec<char>,
     detected_libraries: Vec<String>,
     selected_ssd: Option<usize>,
     selected_hdd: Option<usize>,
+    winfsp_err: Option<String>,
     mount_letter_idx: usize,
     new_pin_input: String,
 
@@ -56,7 +56,7 @@ struct RustCacheApp {
 impl RustCacheApp {
     fn new(
         ctx: &egui::Context,
-        winfsp_token: Option<winfsp::FspInit>,
+        winfsp_init_res: Result<winfsp::FspInit, String>,
         start_minimized: bool,
         force_quit: Arc<AtomicBool>,
     ) -> Self {
@@ -64,16 +64,20 @@ impl RustCacheApp {
         let window_visible = Arc::new(AtomicBool::new(!start_minimized));
         let tray = TrayController::start(ctx.clone(), Arc::clone(&force_quit), Arc::clone(&window_visible));
         let is_admin = is_process_elevated();
+        let (winfsp_token, winfsp_err) = match winfsp_init_res {
+            Ok(tok) => (Some(tok), None),
+            Err(e) => (None, Some(e)),
+        };
         let ready = winfsp_token.is_some();
 
         let mut app = Self {
             config: cfg,
-            ssds: Vec::new(),
-            hdds: Vec::new(),
+            volumes: Vec::new(),
             free_letters: Vec::new(),
             detected_libraries: Vec::new(),
             selected_ssd: None,
             selected_hdd: None,
+            winfsp_err,
             mount_letter_idx: 0,
             new_pin_input: String::new(),
             session: None,
@@ -104,21 +108,40 @@ impl RustCacheApp {
 
     fn refresh_disks(&mut self) {
         let (all, free) = scan_volumes();
-        self.ssds = all.iter().filter(|v| !v.is_hdd).cloned().collect();
-        self.hdds = all.iter().filter(|v| v.is_hdd).cloned().collect();
+        self.volumes = all;
         self.free_letters = free;
 
         self.selected_ssd = self
             .config
             .ssd_letter
-            .and_then(|c| self.ssds.iter().position(|d| d.letter == c))
-            .or_else(|| (!self.ssds.is_empty()).then_some(0));
+            .and_then(|c| self.volumes.iter().position(|d| d.letter == c))
+            .or_else(|| self.volumes.iter().position(|d| !d.is_hdd))
+            .or_else(|| (!self.volumes.is_empty()).then_some(0));
 
+        let ssd_i = self.selected_ssd;
         self.selected_hdd = self
             .config
             .hdd_letter
-            .and_then(|c| self.hdds.iter().position(|d| d.letter == c))
-            .or_else(|| (!self.hdds.is_empty()).then_some(0));
+            .and_then(|c| {
+                self.volumes
+                    .iter()
+                    .position(|d| d.letter == c)
+                    .filter(|&i| Some(i) != ssd_i)
+            })
+            .or_else(|| {
+                self.volumes
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, d)| d.is_hdd && Some(i) != ssd_i)
+                    .map(|(i, _)| i)
+            })
+            .or_else(|| {
+                self.volumes
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, _)| Some(i) != ssd_i)
+                    .map(|(i, _)| i)
+            });
 
         self.mount_letter_idx = self
             .config
@@ -132,7 +155,7 @@ impl RustCacheApp {
     fn refresh_detected_libraries(&mut self) {
         self.detected_libraries = self
             .selected_hdd
-            .and_then(|idx| self.hdds.get(idx))
+            .and_then(|idx| self.volumes.get(idx))
             .map(|h| discover_game_libraries(h.letter))
             .unwrap_or_default();
     }
@@ -145,8 +168,8 @@ impl RustCacheApp {
     }
 
     fn save_current_config(&mut self) {
-        self.config.ssd_letter = self.selected_ssd.and_then(|i| self.ssds.get(i)).map(|v| v.letter);
-        self.config.hdd_letter = self.selected_hdd.and_then(|i| self.hdds.get(i)).map(|v| v.letter);
+        self.config.ssd_letter = self.selected_ssd.and_then(|i| self.volumes.get(i)).map(|v| v.letter);
+        self.config.hdd_letter = self.selected_hdd.and_then(|i| self.volumes.get(i)).map(|v| v.letter);
         self.config.mount_letter = self.free_letters.get(self.mount_letter_idx).copied();
         self.config.save();
     }
@@ -221,8 +244,13 @@ impl RustCacheApp {
             }
         };
 
-        let ssd = self.ssds[ssd_i].clone();
-        let hdd = self.hdds[hdd_i].clone();
+        if ssd_i == hdd_i {
+            self.status_msg = "El SSD caché y la unidad a acelerar deben ser discos distintos.".into();
+            self.is_error = true;
+            return;
+        }
+        let ssd = self.volumes[ssd_i].clone();
+        let hdd = self.volumes[hdd_i].clone();
         let cache_bytes = self.compute_selected_cache_bytes(&ssd);
 
         if cache_bytes < 4 * 1024 * 1024 * 1024 {
@@ -443,7 +471,7 @@ impl eframe::App for RustCacheApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 // Cabecera
                 ui.horizontal(|ui| {
-                    ui.heading("RustCache v0.4.2 — HDD + SSD");
+                    ui.heading("RustCache v0.4.3 — HDD + SSD");
                     if self.is_admin {
                         ui.colored_label(
                             egui::Color32::from_rgb(120, 220, 140),
@@ -489,19 +517,31 @@ impl eframe::App for RustCacheApp {
                             ui.horizontal(|ui| {
                                 ui.colored_label(
                                     egui::Color32::from_rgb(255, 160, 160),
-                                    "WinFsp no está instalado. Es necesario una sola vez para el driver firmado (compatible con Secure Boot).",
+                                    match &self.winfsp_err {
+                                        Some(e) => format!("WinFsp no detectado ({}). Instálalo desde winfsp.dev y reinicia la app.", e),
+                                        None => "WinFsp no está instalado. Es necesario una sola vez para el driver firmado (compatible con Secure Boot).".into(),
+                                    },
                                 );
                                 if ui.button("Descargar WinFsp (winfsp.dev)").clicked() {
                                     open_url_in_browser("https://winfsp.dev/rel/");
                                 }
                                 if ui.button("Reintentar detección").clicked() {
-                                    if let Ok(tok) = winfsp::winfsp_init() {
-                                        self.winfsp_token = Some(tok);
-                                        self.status_msg = "WinFsp detectado correctamente. Ya puedes combinar tus discos.".into();
-                                        self.is_error = false;
-                                    } else {
-                                        self.status_msg = "Aún no se detecta WinFsp. Finaliza el instalador .msi y vuelve a intentar.".into();
-                                        self.is_error = true;
+                                    match winfsp::winfsp_init() {
+                                        Ok(tok) => {
+                                            self.winfsp_token = Some(tok);
+                                            self.winfsp_err = None;
+                                            self.status_msg = "WinFsp detectado correctamente. Ya puedes combinar tus discos.".into();
+                                            self.is_error = false;
+                                        }
+                                        Err(e) => {
+                                            let detail = format!("{:?}", e);
+                                            self.winfsp_err = Some(detail.clone());
+                                            self.status_msg = format!(
+                                                "Aún no se detecta WinFsp ({}). Si acabas de instalar el .msi, cierra y vuelve a abrir RustCache.exe.",
+                                                detail
+                                            );
+                                            self.is_error = true;
+                                        }
                                     }
                                 }
                             });
@@ -510,55 +550,81 @@ impl eframe::App for RustCacheApp {
 
                 ui.add_space(6.0);
 
-                // Selección de discos
+                // Selección de discos (SSDs primero a la izquierda, HDDs primero a la derecha; nunca oculta unidades)
+                let mut left_order: Vec<usize> = (0..self.volumes.len()).collect();
+                left_order.sort_by_key(|&i| (self.volumes[i].is_hdd, self.volumes[i].letter));
+
+                let mut right_order: Vec<usize> = (0..self.volumes.len())
+                    .filter(|&i| Some(i) != self.selected_ssd)
+                    .collect();
+                right_order.sort_by_key(|&i| (!self.volumes[i].is_hdd, self.volumes[i].letter));
+
+                let mut refresh_libs = false;
                 ui.columns(2, |cols| {
                     cols[0].label(egui::RichText::new("1. SSD que actuará como Caché").strong().size(14.5));
                     cols[0].add_space(4.0);
-                    if self.ssds.is_empty() {
-                        cols[0].label("No se detectó ningún volumen SSD.");
+                    if left_order.is_empty() {
+                        cols[0].label("No se detectó ningún volumen local.");
                     } else {
-                        for (i, ssd) in self.ssds.iter().enumerate() {
+                        for idx in left_order {
+                            let vol = &self.volumes[idx];
+                            let badge = if vol.is_hdd { "[HDD]" } else { "[SSD]" };
+                            let accent = if vol.is_hdd {
+                                egui::Color32::from_rgb(200, 150, 90)
+                            } else {
+                                egui::Color32::from_rgb(76, 175, 255)
+                            };
                             if Self::draw_disk_card(
                                 &mut cols[0],
-                                ssd,
-                                self.selected_ssd == Some(i),
-                                "[SSD]",
-                                egui::Color32::from_rgb(76, 175, 255),
+                                vol,
+                                self.selected_ssd == Some(idx),
+                                badge,
+                                accent,
                                 self.config.size_preset,
                             ) && !locked
                             {
-                                self.selected_ssd = Some(i);
+                                self.selected_ssd = Some(idx);
+                                if self.selected_hdd == Some(idx) {
+                                    self.selected_hdd = (0..self.volumes.len()).find(|&j| j != idx);
+                                    refresh_libs = true;
+                                }
                             }
                             cols[0].add_space(5.0);
                         }
                     }
 
-                    cols[1].label(egui::RichText::new("2. HDD que deseas acelerar").strong().size(14.5));
+                    cols[1].label(egui::RichText::new("2. HDD / Unidad que deseas acelerar").strong().size(14.5));
                     cols[1].add_space(4.0);
-                    if self.hdds.is_empty() {
-                        cols[1].label("No se detectó ningún disco mecánico (HDD).");
+                    if right_order.is_empty() {
+                        cols[1].label("Necesitas al menos 2 unidades distintas (SSD + HDD).");
                     } else {
-                        let mut refresh_libs = false;
-                        for (i, hdd) in self.hdds.iter().enumerate() {
+                        for idx in right_order {
+                            let vol = &self.volumes[idx];
+                            let badge = if vol.is_hdd { "[HDD]" } else { "[Disco]" };
+                            let accent = if vol.is_hdd {
+                                egui::Color32::from_rgb(255, 179, 71)
+                            } else {
+                                egui::Color32::from_rgb(160, 190, 220)
+                            };
                             if Self::draw_disk_card(
                                 &mut cols[1],
-                                hdd,
-                                self.selected_hdd == Some(i),
-                                "[HDD]",
-                                egui::Color32::from_rgb(255, 179, 71),
+                                vol,
+                                self.selected_hdd == Some(idx),
+                                badge,
+                                accent,
                                 self.config.size_preset,
                             ) && !locked
                             {
-                                self.selected_hdd = Some(i);
+                                self.selected_hdd = Some(idx);
                                 refresh_libs = true;
                             }
                             cols[1].add_space(5.0);
                         }
-                        if refresh_libs {
-                            self.refresh_detected_libraries();
-                        }
                     }
                 });
+                if refresh_libs {
+                    self.refresh_detected_libraries();
+                }
 
                 ui.add_space(6.0);
 
@@ -575,7 +641,7 @@ impl eframe::App for RustCacheApp {
                         .add_enabled(!locked && self.selected_hdd.is_some(), egui::Button::new("Explorar..."))
                         .clicked()
                     {
-                        let hdd_letter = self.hdds[self.selected_hdd.unwrap()].letter;
+                        let hdd_letter = self.volumes[self.selected_hdd.unwrap()].letter;
                         let start = format!("{}:\\", hdd_letter);
                         if let Some(chosen) = rfd::FileDialog::new().set_directory(&start).pick_folder() {
                             let s = chosen.to_string_lossy().to_string();
@@ -1029,7 +1095,7 @@ impl eframe::App for RustCacheApp {
 
 fn main() -> eframe::Result<()> {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
-    let winfsp_token = winfsp::winfsp_init().ok();
+    let winfsp_init_res = winfsp::winfsp_init().map_err(|e| format!("{:?}", e));
     let force_quit = Arc::new(AtomicBool::new(false));
 
     let options = eframe::NativeOptions {
@@ -1041,13 +1107,13 @@ fn main() -> eframe::Result<()> {
 
     let fq_clone = Arc::clone(&force_quit);
     eframe::run_native(
-        "RustCache v0.4.2 — Acelerador HDD + SSD",
+        "RustCache v0.4.3 — Acelerador HDD + SSD",
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(RustCacheApp::new(
                 &cc.egui_ctx,
-                winfsp_token,
+                winfsp_init_res,
                 start_minimized,
                 fq_clone,
             )))

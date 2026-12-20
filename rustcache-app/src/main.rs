@@ -251,7 +251,7 @@ impl RustCacheApp {
         if self.config.mount_mode == MountMode::EmptyFolder {
             let mp_lower = mount_target.to_ascii_lowercase();
             let hr_lower = hdd_root.to_string_lossy().to_ascii_lowercase();
-            let hr_prefix = format!("{}\", hr_lower.trim_end_matches('\'));
+            let hr_prefix = format!("{}\\", hr_lower.trim_end_matches('\\'));
             if mp_lower == hr_lower || mp_lower.starts_with(&hr_prefix) {
                 self.status_msg =
                     "No puedes montar la carpeta acelerada dentro del propio HDD origen (evita bucle infinito)."

@@ -49,4 +49,3 @@ jobs:
         with:
           name: RustCache-Windows11-x64-v0.4.1
           path: dist/RustCache.exe
-```[cite: 7]

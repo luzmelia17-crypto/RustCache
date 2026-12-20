@@ -9,7 +9,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Ioctl::{
     DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY,
-    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
+    PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
     STORAGE_PROPERTY_QUERY, STORAGE_TEMPERATURE_DATA_DESCRIPTOR, StorageDeviceProperty,
     StorageDeviceSeekPenaltyProperty, StorageDeviceTemperatureProperty, VOLUME_DISK_EXTENTS,
 };
@@ -17,6 +17,7 @@ use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTAT
 use windows::Win32::System::IO::DeviceIoControl;
 
 const DRIVE_FIXED: u32 = 3;
+const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 
 #[derive(Debug, Clone)]
 pub struct VolumeDiskInfo {
